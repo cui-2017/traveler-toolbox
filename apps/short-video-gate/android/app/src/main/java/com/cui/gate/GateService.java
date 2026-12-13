@@ -42,6 +42,13 @@ public class GateService extends AccessibilityService {
     /** 常驻通知：channel id 固定，点开回主页 */
     private static final String CH_TIMER = "gate.timer";
     private static final int NOTIF_ID = 2001;
+    /** 到点提醒（网页会话专用）：单独一条，可以被手动划掉，也不影响常驻那条 */
+    private static final String CH_DEADLINE = "gate.deadline";
+    private static final int NOTIF_ID_DEADLINE = 2002;
+    /** 网页会话的 appPkg 前缀：「web:」+ host，永远不出现在 targets 里，所以不参与 targets 判断 */
+    static final String WEB_PREFIX = "web:";
+    /** 网页会话兜底上限：承诺时间再加 2 小时就自动结账，避免忘关后记成 10 小时 */
+    private static final long WEB_MAX_MS = 2 * 60 * 60 * 1000L;
     /** 通知「结束」按钮的包内广播 action，EndActionReceiver 接 */
     static final String ACTION_END = "com.cui.gate.ACTION_END";
     /** 通知「＋5 分钟」按钮的包内广播 action，同样由 EndActionReceiver 接 */
@@ -141,6 +148,8 @@ public class GateService extends AccessibilityService {
     private int sbH = -1;
     /** gate.timer 的 channel 只建一次 */
     private boolean channelReady;
+    /** gate.deadline 的 channel 只建一次 */
+    private boolean deadlineChannelReady;
 
     private final Context ctx = this;
 
@@ -168,12 +177,44 @@ public class GateService extends AccessibilityService {
      */
     public static boolean startSession(String pkg, String purposeId, String label, String note, int budgetMin) {
         if (instance == null) return false;
-        // 计时条还在跑时又点「试弹」，先把上一段结账，否则会留下一条永远 endAt=0 的孤儿会话
-        if (instance.active != null) instance.endSession("forceEnd");
+        // 计时条还在跑时又点「试弹」，先把上一段结账，否则会留下一条永远 endAt=0 的孤儿会话。
+        // 但跑过 1 分钟的算真实使用，记 left（进统计）；刚点错立刻重来的才记 forceEnd
+        if (instance.active != null) {
+            instance.endSession(instance.settleReason(instance.active));
+        }
         instance.gatePkg = pkg;
         instance.fg = "";
-        instance.onDeclared(purposeId, label, note, budgetMin);
+        instance.onDeclared(SessionStore.KIND_APP, "", "", purposeId, label, note, budgetMin);
         return true;
+    }
+
+    /**
+     * 主页「网页」栏调用：纯手动开一段网页计时（不打开浏览器、不读地址栏、不检测前台）。
+     * appPkg 记成 "web:" + host，只作标识用，不参与 targets 判断。
+     * 返回 false 表示服务没起（无障碍未开启），调用方负责提示。
+     */
+    public static boolean startWebSession(String host, String siteName, String purposeId,
+                                          String label, String note, int budgetMin) {
+        if (instance == null) return false;
+        if (host == null) host = "";
+        if (host.length() == 0) return false;
+        if (instance.active != null) {
+            instance.endSession(instance.settleReason(instance.active));
+        }
+        instance.gatePkg = WEB_PREFIX + host;
+        instance.fg = "";
+        instance.onDeclared(SessionStore.KIND_WEB, host, siteName, purposeId, label, note, budgetMin);
+        return true;
+    }
+
+    /** 被新会话顶掉时怎么结账：跑够 1 分钟算真实使用，刚点错立刻重来才算 forceEnd */
+    private String settleReason(final SessionStore.Session old) {
+        try {
+            long ran = SystemClock.elapsedRealtime() - monoStart;
+            if (old != null && ran >= 60_000L) return "left";
+        } catch (Exception ignored) {
+        }
+        return "forceEnd";
     }
 
     /** 主页开关调用：立即生效，关掉时顺手收掉正在进行的会话与所有浮层 */
@@ -233,11 +274,14 @@ public class GateService extends AccessibilityService {
         instance.endSession("removed");   // 不是 manual：不要把人拽回主页
     }
 
-    /** 通知 action 用：服务被杀时也要能把常驻通知撤掉 */
+    /** 通知 action 用：服务被杀时也要能把常驻通知和到点提醒都撤掉 */
     public static void cancelNotification(Context ctx) {
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(NOTIFICATION_SERVICE);
-            if (nm != null) nm.cancel(NOTIF_ID);
+            if (nm != null) {
+                nm.cancel(NOTIF_ID);
+                nm.cancel(NOTIF_ID_DEADLINE);   // 服务已死时 2002 也要跟 2001 一起走
+            }
         } catch (Exception ignored) {
         }
     }
@@ -251,6 +295,18 @@ public class GateService extends AccessibilityService {
     /** 主页/通知用：当前是否有一段正在跑的会话 */
     public static boolean hasActive() {
         return instance != null && instance.active != null;
+    }
+
+    /** 主页用：当前这段是网页会话吗（应用栏和网页栏各自只显示自己那一种） */
+    public static boolean activeIsWeb() {
+        return instance != null && instance.active != null && instance.active.isWeb();
+    }
+
+    /** 主页网页栏用：当前网页会话的站点显示名；不是网页会话返回 "" */
+    public static String activeSiteName() {
+        if (instance == null || instance.active == null || !instance.active.isWeb()) return "";
+        String n = instance.active.siteName;
+        return n == null ? "" : n;
     }
 
     /**
@@ -294,6 +350,8 @@ public class GateService extends AccessibilityService {
      */
     private final BroadcastReceiver screenOffRx = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
+            // 网页会话是手动开的：人这会儿在看电脑，锁手机不该停表，继续计时
+            if (active != null && active.isWeb()) return;
             if (active == null || paused) return;
             paused = true;
             pausedAt = SystemClock.elapsedRealtime();
@@ -442,6 +500,10 @@ public class GateService extends AccessibilityService {
     }
 
     private void handleForeground(String pkg) {
+        // 网页会话（在电脑上看）：手机前台是谁跟它毫无关系，一律直接 return —
+        // 既不排 60 秒的离开判定，也不碰浮层。它只靠手动结束 / 到点 / 2 小时兜底收尾。
+        if (active != null && active.isWeb()) return;
+
         // 锁屏暂停期间一律不处理：锁屏界面 / SystemUI 的窗口事件不是「离开」，
         // 否则睡前锁个屏，60 秒后又被判成 left，解锁回来照样弹门
         if (paused) {
@@ -601,7 +663,7 @@ public class GateService extends AccessibilityService {
         gateRoot = Overlays.gate(this, label, lastSessionText(pkg),
                 new Overlays.OnEnter() {
                     @Override public void onEnter(String purposeId, String purposeLabel, String note, int budgetMin) {
-                        onDeclared(purposeId, purposeLabel, note, budgetMin);
+                        onDeclared(SessionStore.KIND_APP, "", "", purposeId, purposeLabel, note, budgetMin);
                     }
                 },
                 new Overlays.OnAction() {
@@ -689,18 +751,30 @@ public class GateService extends AccessibilityService {
         fg = "";       // 同上：不清空的话，从桌面再进同一个 App 时会被旧的 fg 卡住
     }
 
-    private void onDeclared(String purposeId, String purposeLabel, String note, int budgetMin) {
-        String targetPkg = gatePkg;
+    private void onDeclared(String kind, String siteHost, String siteName,
+                            String purposeId, String purposeLabel, String note, int budgetMin) {
+        boolean web = SessionStore.KIND_WEB.equals(kind);
+        // 应用会话 = 闸门拦下的那个包名；网页会话 = "web:" + host（只是标识，不进 targets）
+        String targetPkg = web ? WEB_PREFIX + (siteHost == null ? "" : siteHost) : gatePkg;
         mutePkg = "";    // 已经重新声明过，静音解除
         gateGoneAt = 0;  // 声明后不要再记 10 秒旧日志，免得把有用记录挤掉
         gateLoopPkg = "";   // 用户已经选完了：循环计数归零，否则下次进来会被误判成循环
         gateLoopCount = 0;
-        boolean alreadyForeground = targetPkg.equals(fg);
+        // 网页会话不在任何应用里，不能拿「人是否已经在目标 App」来判断要不要拉起
+        boolean alreadyForeground = !web && targetPkg.equals(fg);
         try {
             removeGate();
             // removeGate 会把 fg 清空；人其实就在目标 App 里的话要还原，
             // 否则 3 分钟后的「还继续吗」卡片会因为 fg 对不上而不弹
             if (alreadyForeground) fg = targetPkg;
+
+            if (web) {
+                // 上一段留下的提醒类浮层 / 到点通知 / 离开倒计时，全部作废
+                cancelLeave();
+                removeStrip();
+                removeCard();
+                cancelDeadlineNotification();
+            }
 
             long nowWall = System.currentTimeMillis();
             paused = false;        // 新会话绝不继承上一段的暂停状态
@@ -719,6 +793,9 @@ public class GateService extends AccessibilityService {
             s.promisedEndAt = nowWall + budgetMin * 60_000L;
             s.endAt = 0;
             s.exitReason = "";
+            s.kind = web ? SessionStore.KIND_WEB : SessionStore.KIND_APP;
+            s.siteHost = web ? (siteHost == null ? "" : siteHost) : "";
+            s.siteName = web ? (siteName == null ? "" : siteName) : "";
 
             active = s;
             sessions.add(s);
@@ -729,7 +806,8 @@ public class GateService extends AccessibilityService {
 
             showIndicator();
             // 仅在还没到目标 App 前台时才拉起，否则等于在它自己的 task 上重放 LAUNCHER，容易白屏或被 ROM 拒绝
-            if (!alreadyForeground) launch(targetPkg);
+            // 网页会话绝不拉起任何东西：它只是在记账
+            if (!web && !alreadyForeground) launch(targetPkg);
             startTick();
         } catch (Exception e) {
             // 任何异常都不能把闸门留在屏幕上
@@ -1237,6 +1315,80 @@ public class GateService extends AccessibilityService {
         }
     }
 
+    // ---------- 到点提醒（网页会话） ----------
+
+    /**
+     * 网页会话到点：发一条能看见的提醒（HIGH channel，默认不响铃但会震动）。
+     * 为什么必须单独一条：网页会话的显示形态可能是球/胶囊，用户锁着屏看电脑时
+     * 浮层根本看不见；常驻那条是 LOW 的静音通知，不该拿它当提醒。
+     */
+    private void notifyDeadline() {
+        if (active == null || !active.isWeb()) return;
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null || !canNotify()) return;
+        ensureDeadlineChannel(nm);
+        int budget = (int) Math.max(1, (monoPromise - monoStart) / 60_000L);
+        String site = active.siteName == null || active.siteName.length() == 0
+                ? "网页" : active.siteName;
+        try {
+            Intent open = new Intent(this, MainActivity.class);
+            open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent pi = PendingIntent.getActivity(this, 4, open,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            // 与常驻通知共用同一组包内广播 action：EndActionReceiver 里已经分流好了
+            PendingIntent endPi = PendingIntent.getBroadcast(this, 5,
+                    new Intent(ACTION_END).setPackage(getPackageName()),
+                    PendingIntent.FLAG_IMMUTABLE);
+            PendingIntent plusPi = PendingIntent.getBroadcast(this, 6,
+                    new Intent(ACTION_EXTEND).setPackage(getPackageName()),
+                    PendingIntent.FLAG_IMMUTABLE);
+
+            Notification.Builder b = new Notification.Builder(this, CH_DEADLINE);
+            b.setSmallIcon(android.R.drawable.ic_menu_recent_history);
+            b.setContentTitle(site + " · 已经 " + budget + " 分钟");
+            b.setContentText("承诺的时间到了。还看的话，给自己加 5 分钟。");
+            b.setAutoCancel(true);          // 点一下 / 划掉都该走人，别让它变成第二条常驻
+            b.setOnlyAlertOnce(true);
+            b.setShowWhen(true);
+            b.setWhen(System.currentTimeMillis());
+            b.setContentIntent(pi);
+            b.setCategory(Notification.CATEGORY_REMINDER);
+            b.setVisibility(Notification.VISIBILITY_PUBLIC);
+            Icon endIcon = Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel);
+            Icon plusIcon = Icon.createWithResource(this, android.R.drawable.ic_menu_add);
+            b.addAction(new Notification.Action.Builder(endIcon, "停止", endPi).build());
+            b.addAction(new Notification.Action.Builder(plusIcon, "＋5 分钟", plusPi).build());
+            nm.notify(NOTIF_ID_DEADLINE, b.build());
+        } catch (Exception ignored) {
+            // 没有通知权限时 notify 会被静默丢弃，但计时不受影响
+        }
+    }
+
+    /** 到点提醒 channel：HIGH + 默认静音（不响铃）+ 震动，只建一次 */
+    private void ensureDeadlineChannel(NotificationManager nm) {
+        if (deadlineChannelReady) return;
+        try {
+            NotificationChannel ch = new NotificationChannel(CH_DEADLINE, "到点提醒",
+                    NotificationManager.IMPORTANCE_HIGH);
+            ch.setDescription("到点提醒");
+            ch.setSound(null, null);       // 默认不响铃：凌晨到点也别把全家吵醒
+            ch.enableVibration(true);
+            ch.setShowBadge(true);
+            nm.createNotificationChannel(ch);
+            deadlineChannelReady = true;
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 撤掉到点提醒（结束 / 续时 / 新会话开始都要撤，否则会挂着一条过期的） */
+    private void cancelDeadlineNotification() {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(NOTIF_ID_DEADLINE);
+        } catch (Exception ignored) {
+        }
+    }
+
     // ---------- 到点：A 提示条 → B 卡片 ----------
 
     private void startTick() {
@@ -1248,42 +1400,62 @@ public class GateService extends AccessibilityService {
                 if (paused) return;
                 updateIndicator();
 
+                boolean web = active.isWeb();
+
                 // 主动核对前台：launcher 不派发窗口事件，关掉/划掉目标 App 后
                 // 一个事件都不会来，只靠 handleForeground 的话会话永远不结束。
-                String realFg = foregroundByWindows();
-                if (realFg.length() == 0 || realFg.equals(active.appPkg)
-                        || !isRealApp(realFg) || isIme(realFg)) {
-                    probePkg = "";
-                    probeHits = 0;
-                    // 人又在目标 App 里了（可能没派发窗口事件）：撤掉离开倒计时，
-                    // 否则 fg 还停在 launcher 上，60 秒后会把一段正在用的会话结掉
-                    if (realFg.equals(active.appPkg)) {
-                        fg = realFg;
-                        cancelLeave();
+                // 网页会话跟手机前台无关，整段跳过（省一次 getWindows 遍历）。
+                if (!web) {
+                    String realFg = foregroundByWindows();
+                    if (realFg.length() == 0 || realFg.equals(active.appPkg)
+                            || !isRealApp(realFg) || isIme(realFg)) {
+                        probePkg = "";
+                        probeHits = 0;
+                        // 人又在目标 App 里了（可能没派发窗口事件）：撤掉离开倒计时，
+                        // 否则 fg 还停在 launcher 上，60 秒后会把一段正在用的会话结掉
+                        if (realFg.equals(active.appPkg)) {
+                            fg = realFg;
+                            cancelLeave();
+                        }
+                    } else if (realFg.equals(probePkg)) {
+                        probeHits++;
+                        // 连拍两次才动手：通知栏下拉、悬浮窗这类一闪而过的窗口不该被判成离开
+                        if (probeHits >= 2) {
+                            // fg 可能还停在旧值上（没有离开事件），先纠正，
+                            // 否则 leaveR 里那句 !active.appPkg.equals(fg) 永远为假、白等一场
+                            fg = realFg;
+                            removeStrip();
+                            removeCard();
+                            // leaveR == null 才排：每轮都 scheduleLeave 会把 60 秒无限往后推
+                            if (leaveR == null) scheduleLeave();
+                        }
+                    } else {
+                        probePkg = realFg;
+                        probeHits = 1;
                     }
-                } else if (realFg.equals(probePkg)) {
-                    probeHits++;
-                    // 连拍两次才动手：通知栏下拉、悬浮窗这类一闪而过的窗口不该被判成离开
-                    if (probeHits >= 2) {
-                        // fg 可能还停在旧值上（没有离开事件），先纠正，
-                        // 否则 leaveR 里那句 !active.appPkg.equals(fg) 永远为假、白等一场
-                        fg = realFg;
-                        removeStrip();
-                        removeCard();
-                        // leaveR == null 才排：每轮都 scheduleLeave 会把 60 秒无限往后推
-                        if (leaveR == null) scheduleLeave();
-                    }
-                } else {
-                    probePkg = realFg;
-                    probeHits = 1;
                 }
 
                 long now = SystemClock.elapsedRealtime();
+
+                // 网页会话兜底：忘了关也不能把一整晚记成一段会话
+                if (web && now > monoPromise + WEB_MAX_MS) {
+                    endSession("overdue");
+                    return;   // 会话已结，tick 由 endSession 撤掉，不再往下排
+                }
+
                 if (!warned && now >= monoPromise) {
                     warned = true;
-                    showStrip();
+                    // 网页会话：浮层可能被锁屏挡住 / 形态是通知，到点必须单独发一条提醒。
+                    // 但通知权限被拒时 notifyDeadline 会直接返回，那时必须退回提示条，不能完全无声
+                    if (web) {
+                        if (canNotify()) notifyDeadline();
+                        else showStrip();
+                    } else {
+                        showStrip();
+                    }
                 }
-                if (!escalated && now >= monoPromise + 3 * 60_000L) {
+                // 3 分钟后的「还继续吗」卡片只对应用会话有意义（网页会话没有前台可判断）
+                if (!web && !escalated && now >= monoPromise + 3 * 60_000L) {
                     escalated = true;
                     removeStrip();
                     showCard();
@@ -1397,6 +1569,8 @@ public class GateService extends AccessibilityService {
         escalated = false;
         removeStrip();
         removeCard();
+        // 到点提醒已经没用（刚续了 5 分钟），必须撤掉，否则会挂着一条过期通知
+        cancelDeadlineNotification();
         store.saveSessions(sessions);
         updateIndicator();
         if (bar != null) armCollapse();
@@ -1430,12 +1604,15 @@ public class GateService extends AccessibilityService {
         removeIndicator();     // 浮层 + 常驻通知 + 6 秒收回，全部撤干净
         removeStrip();
         removeCard();
+        cancelDeadlineNotification();   // 到点提醒也一起撤：会话没了，这条就是垃圾
         warned = false;
         escalated = false;
         toast(msg);
 
-        // 用户自己点了「结束」：把人送回闸口，并在主页顶部留一句「上一次用了多久」
-        if ("manual".equals(reason)) {
+        // 用户自己点了「结束」：把人送回闸口，并在主页顶部留一句「上一次用了多久」。
+        // 网页会话例外：人可能正在别的界面/电脑前，拉回主页很突兀，只弹提示
+        boolean webEnded = endedPkg != null && endedPkg.startsWith(WEB_PREFIX);
+        if ("manual".equals(reason) && !webEnded) {
             // 结束之后又回到这个 App，不该再问一遍；等真的换到别的应用再解除
             mutePkg = endedPkg;
             muteUntil = SystemClock.elapsedRealtime() + 8000;   // 覆盖「结束→看小结→返回」这条路径
@@ -1458,6 +1635,7 @@ public class GateService extends AccessibilityService {
         removeIndicator();
         removeStrip();
         removeCard();
+        cancelDeadlineNotification();
     }
 
     // ---------- 小工具 ----------

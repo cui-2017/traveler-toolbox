@@ -34,17 +34,19 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * 主页：底部三栏（应用 / 统计 / 设置）。
+ * 主页：底部四栏（应用 / 网页 / 统计 / 设置）。
  * 纯 framework View 拼装，无 AndroidX / 无布局文件；每栏各带一个 ScrollView，切换只换内容区。
  * 统计口径与 SessionStore.Session 的 isHonest / overPromisedMin / actualMin 保持一致，
  * exitReason == "forceEnd" 的记录（关总开关、试弹结算产生的）不计入。
+ * 网页会话（kind=web）与应用会话合并统计，不分类显示。
  */
 public class MainActivity extends Activity {
 
     private static final int TAB_APPS = 0;
-    private static final int TAB_STATS = 1;
-    private static final int TAB_SETTINGS = 2;
-    private static final String[] TAB_TITLES = {"应用", "统计", "设置"};
+    private static final int TAB_WEB = 1;
+    private static final int TAB_STATS = 2;
+    private static final int TAB_SETTINGS = 3;
+    private static final String[] TAB_TITLES = {"应用", "网页", "统计", "设置"};
 
     private static final int BLUE = 0xFF4C8DFF;
     private static final int FG = 0xFFF2F2F2;
@@ -73,8 +75,8 @@ public class MainActivity extends Activity {
     /** 当前栏的 ScrollView，用于「切回来就滚到顶部」 */
     private ScrollView currentScroll;
 
-    private final TextView[] navText = new TextView[3];
-    private final View[] navMark = new View[3];
+    private final TextView[] navText = new TextView[TAB_TITLES.length];
+    private final View[] navMark = new View[TAB_TITLES.length];
 
     /** 上次结束的小结只展示一次，避免 onResume 反复出现 */
     private boolean summaryShown;
@@ -216,6 +218,7 @@ public class MainActivity extends Activity {
 
         LinearLayout col;
         if (tab == TAB_APPS) col = buildApps(store);
+        else if (tab == TAB_WEB) col = buildWeb(store);
         else if (tab == TAB_STATS) col = buildStats(store);
         else col = buildSettings(store);
 
@@ -236,7 +239,7 @@ public class MainActivity extends Activity {
     }
 
     private void updateNav() {
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < TAB_TITLES.length; i++) {
             boolean on = i == tab;
             navText[i].setTextColor(on ? BLUE : DIM);
             navText[i].getPaint().setFakeBoldText(on);
@@ -265,7 +268,7 @@ public class MainActivity extends Activity {
         return t;
     }
 
-    /** 底部三个等宽可点项：上方 2dp 高亮短线 + 文字变色加粗 */
+    /** 底部四栏等宽可点项：上方 2dp 高亮短线 + 文字变色加粗 */
     private View navBar() {
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
@@ -277,7 +280,7 @@ public class MainActivity extends Activity {
 
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < TAB_TITLES.length; i++) {
             final int index = i;
 
             LinearLayout item = new LinearLayout(this);
@@ -635,7 +638,130 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    // ---------- 栏二：统计 ----------
+    // ---------- 栏二：网页 ----------
+
+    /**
+     * 网页栏：纯手动。列出站点，右侧「倒计时」→ 弹同一张闸门（用途 + 时长）→ 开始计时。
+     * 不打开浏览器、不读地址栏、不检测前台，所以这里一个权限都不用要。
+     */
+    private LinearLayout buildWeb(final SessionStore store) {
+        LinearLayout col = column();
+        final List<SessionStore.Session> all = store.loadSessions();
+        final long dayStart = todayStart();
+
+        col.addView(note("在电脑上看的时候，这里点一下开始记"));
+
+        List<SessionStore.WebSite> sites = store.getWebSiteList();
+        if (sites.isEmpty()) {
+            col.addView(emptyBox("还没有网页站点",
+                    "这一版内置了三个站点；站点清单会在下一版支持远程配置。"));
+            return col;
+        }
+
+        LinearLayout list = card();
+        int shown = 0;
+        for (int i = 0; i < sites.size(); i++) {
+            SessionStore.WebSite w = sites.get(i);
+            if (!w.enabled) continue;            // 站点可被远程配置关掉，关掉的不渲染
+            if (shown > 0) {
+                View hair = new View(this);
+                hair.setBackgroundColor(INNER_HAIR);
+                list.addView(hair, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+            }
+            list.addView(webRow(w, todaySiteSubtitle(all, w.host, dayStart)));
+            shown++;
+        }
+        col.addView(list, cardLp());
+        return col;
+    }
+
+    /** 副标题：域名 + 今天 N 次 · 共 M 分钟；没有记录就说「今天还没用」 */
+    private String todaySiteSubtitle(List<SessionStore.Session> all, String host, long dayStart) {
+        int cnt = 0;
+        float sum = 0f;
+        for (SessionStore.Session s : all) {
+            if (!s.isWeb()) continue;
+            if (host == null || !host.equals(s.siteHost)) continue;
+            if (s.endAt <= 0 || s.startAt < dayStart) continue;
+            if ("forceEnd".equals(s.exitReason)) continue;
+            cnt++;
+            sum += s.actualMin();
+        }
+        String stat = cnt <= 0 ? "今天还没用" : ("今天 " + cnt + " 次 · 共 " + Math.round(sum) + " 分钟");
+        return host + "　" + stat;
+    }
+
+    /** 一行站点：名称 + 域名/今日统计，右侧「倒计时」按钮 */
+    private View webRow(final SessionStore.WebSite site, String subtitle) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(2), dp(12), dp(2), dp(12));
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+
+        TextView name = new TextView(this);
+        name.setText(site.name);
+        name.setTextColor(0xFFE8E8E8);
+        name.setTextSize(15);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        col.addView(name);
+
+        TextView sub = new TextView(this);
+        sub.setText(subtitle);
+        sub.setTextColor(DIM);
+        sub.setTextSize(12);
+        sub.setSingleLine(true);
+        sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        sub.setPadding(0, dp(3), 0, 0);
+        col.addView(sub);
+
+        row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView go = new TextView(this);
+        go.setText("倒计时");
+        go.setTextColor(0xFFCFE0FF);
+        go.setTextSize(13);
+        go.setGravity(Gravity.CENTER);
+        go.setSingleLine(true);
+        go.setPadding(dp(14), dp(8), dp(14), dp(8));
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(0xFF1F2A3A);
+        g.setCornerRadius(dp(12));
+        g.setStroke(dp(1), 0xFF2E4A6E);
+        go.setBackground(g);
+        go.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { tryWebGate(site.host, site.name); }
+        });
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        glp.leftMargin = dp(10);
+        row.addView(go, glp);
+
+        row.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return row;
+    }
+
+    /** 网页栏「倒计时」：检查总开关 / 服务，再弹与 App 相同的那张闸门 */
+    private void tryWebGate(final String host, final String name) {
+        final SessionStore store = new SessionStore(this);
+        if (!GateService.isRunning()) {
+            toast("无障碍服务没在运行，先到「设置」栏开启它");
+            return;
+        }
+        if (!store.isEnabled()) {
+            toast("闸口总开关关着，先到「设置」栏打开");
+            return;
+        }
+        startActivity(new Intent(this, GateActivity.class)
+                .putExtra("webHost", host)
+                .putExtra("webName", name));
+    }
+
+    // ---------- 栏三：统计 ----------
 
     private LinearLayout buildStats(SessionStore store) {
         LinearLayout col = column();
@@ -800,7 +926,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
-    // ---------- 栏三：设置 ----------
+    // ---------- 栏四：设置 ----------
 
     private LinearLayout buildSettings(final SessionStore store) {
         LinearLayout col = column();
@@ -970,7 +1096,7 @@ public class MainActivity extends Activity {
         });
         col.addView(evRow);
 
-        ver.setText("版本 0.9.5");
+        ver.setText("版本 0.10.1");
         ver.setTextColor(FAINT);
         ver.setTextSize(12);
         ver.setPadding(0, dp(18), 0, dp(6));
@@ -1051,13 +1177,16 @@ public class MainActivity extends Activity {
     /**
      * 有会话就画一张「正在计时」卡，没有就整块收起来。
      * 只在 onResume / 操作后重画，不起定时器——主页不是仪表盘，别为它烧电。
+     * 卡按会话类型分栏：应用栏只显示应用会话，网页栏只显示网页会话（各自栏的顶部）。
      */
     private void renderActive() {
         if (activeHost == null) return;
-        activeHost.removeAllViews();
         activeHost.removeAllViews();   // 反复 render 不能把卡片叠起来
         String info = GateService.hasActive() ? GateService.activeInfo() : "";
-        if (info.length() == 0) {
+        boolean web = GateService.activeIsWeb();
+        // 不是本栏该显示的那种会话：整块收起来，别在两栏里各挂一张
+        if (info.length() == 0 || (tab == TAB_APPS && web) || (tab == TAB_WEB && !web)
+                || (tab != TAB_APPS && tab != TAB_WEB && web)) {
             activeHost.setVisibility(View.GONE);
             return;
         }
@@ -1070,12 +1199,23 @@ public class MainActivity extends Activity {
         String purpose = prev > 0 ? info.substring(0, prev) : "";
         if (purpose.length() == 0) purpose = "这次";
 
+        // 显示口径与 App 完全一致：已 X / 承诺 Y 分钟（不写「剩余」）
+        String body = purpose + " · 已 " + used + " / 承诺 " + budget + " 分钟";
+        String head = "";
+        if (web) {
+            String site = GateService.activeSiteName();
+            if (site.length() == 0) site = "网页";
+            head = site + " · 正在计时";
+        } else {
+            body = "正在计时：" + body;
+        }
+
         activeHost.setVisibility(View.VISIBLE);
-        activeHost.addView(activeBox("正在计时：" + purpose + " · 已 " + used + " / 承诺 " + budget + " 分钟"));
+        activeHost.addView(activeBox(head, body));
     }
 
-    /** 蓝框卡：一行状态 + 两颗按钮（＋5 分钟 / 结束） */
-    private View activeBox(final String text) {
+    /** 蓝框卡：可有可无的一行标题 + 一行状态 + 两颗按钮（＋5 分钟 / 结束） */
+    private View activeBox(String head, String text) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(16), dp(14), dp(16), dp(12));
@@ -1085,11 +1225,21 @@ public class MainActivity extends Activity {
         g.setStroke(dp(1), 0xFF2E4A6E);
         box.setBackground(g);
 
+        if (head != null && head.length() > 0) {
+            TextView h = new TextView(this);
+            h.setText(head);
+            h.setTextColor(0xFFCFE0FF);
+            h.setTextSize(14);
+            h.getPaint().setFakeBoldText(true);
+            box.addView(h);
+        }
+
         TextView m = new TextView(this);
         m.setText(text);
-        m.setTextColor(0xFFCFE0FF);
+        m.setTextColor(head != null && head.length() > 0 ? BODY : 0xFFCFE0FF);
         m.setTextSize(14);
-        m.getPaint().setFakeBoldText(true);
+        m.getPaint().setFakeBoldText(head == null || head.length() == 0);
+        m.setPadding(0, head != null && head.length() > 0 ? dp(4) : 0, 0, 0);
         box.addView(m);
 
         LinearLayout row = new LinearLayout(this);

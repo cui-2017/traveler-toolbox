@@ -92,6 +92,16 @@ public class Overlays {
     // ---------- 闸门 ----------
 
     public static View gate(Context c, String appLabel, String lastText, final OnEnter onEnter, final OnAction onCancel) {
+        return gate(c, appLabel, lastText, null, null, onEnter, onCancel);
+    }
+
+    /**
+     * 同一张闸门，但标题和主按钮文案可以换。
+     * 网页会话用它：标题说「在电脑上看」，按钮说「开始倒计时」——
+     * 表单本身一个字都不改，视觉与 App 会话完全一致。
+     */
+    public static View gate(Context c, String appLabel, String lastText, String titleOverride,
+                            String goOverride, final OnEnter onEnter, final OnAction onCancel) {
         final String[] chosen = {null, null};   // [0]=purposeId [1]=label
         final int[] budget = {0};
         final Runnable[] refreshGo = new Runnable[1];
@@ -135,7 +145,8 @@ public class Overlays {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         TextView title = new TextView(c);
-        title.setText("这次打开" + appLabel + "，是干什么？");
+        title.setText(titleOverride != null && titleOverride.length() > 0
+                ? titleOverride : ("这次打开" + appLabel + "，是干什么？"));
         title.setTextColor(TXT);
         title.setTextSize(19);
         title.getPaint().setFakeBoldText(true);
@@ -321,7 +332,7 @@ public class Overlays {
         }
 
         final TextView go = new TextView(c);
-        go.setText("进入" + appLabel);
+        go.setText(goOverride != null && goOverride.length() > 0 ? goOverride : ("进入" + appLabel));
         go.setTextSize(16);
         go.setGravity(Gravity.CENTER);
         go.setPadding(0, dp(c, 15), 0, dp(c, 15));

@@ -4,6 +4,8 @@
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <!-- notify 形态用常驻通知计时；Android 13+ 需运行时申请，MainActivity 首次切过去时弹 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 到点提醒（gate.deadline）要震动，通知渠道震动必须有这条权限 -->
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <application
         android:label="@string/app_name"

@@ -11,12 +11,17 @@ import android.widget.Toast;
 
 /**
  * 主页「已拦的应用」点一下就在这里弹一次真正的闸门（不用等无障碍事件）。
+ * 网页栏点「倒计时」也走这里：同一张表单，只是标题改成「在电脑上看」、
+ * 主按钮改成「开始倒计时」，提交后由 GateService.startWebSession 起一段网页会话。
  * 表单本身复用 Overlays.gate，保证和自动弹出的那一张长得一样。
  */
 public class GateActivity extends Activity {
 
     /** 目标包名，用字段而不是局部变量：匿名内回调要用 */
     private String pkg = "";
+    /** 网页会话：站点域名 + 显示名；为空表示这次是应用会话 */
+    private String webHost = "";
+    private String webName = "";
 
     @Override
     protected void onCreate(Bundle b) {
@@ -31,12 +36,22 @@ public class GateActivity extends Activity {
         Intent in = getIntent();
         String p = in == null ? null : in.getStringExtra("pkg");
         if (p != null) pkg = p;
+        String host = in == null ? null : in.getStringExtra("webHost");
+        if (host != null) webHost = host;
+        String name = in == null ? null : in.getStringExtra("webName");
+        if (name != null) webName = name;
 
-        String label = appLabel(pkg);
-        View root = Overlays.gate(this, label, "", new Overlays.OnEnter() {
+        final boolean web = webHost.length() > 0;
+        String label = web ? (webName.length() > 0 ? webName : webHost) : appLabel(pkg);
+        View root = Overlays.gate(this, label, "",
+                web ? ("这次在电脑上看" + label + "，是干什么？") : null,
+                web ? "开始倒计时" : null,
+                new Overlays.OnEnter() {
             @Override
             public void onEnter(String purposeId, String purposeLabel, String note, int budgetMin) {
-                boolean ok = GateService.startSession(pkg, purposeId, purposeLabel, note, budgetMin);
+                boolean ok = web
+                        ? GateService.startWebSession(webHost, webName, purposeId, purposeLabel, note, budgetMin)
+                        : GateService.startSession(pkg, purposeId, purposeLabel, note, budgetMin);
                 if (!ok) {
                     Toast.makeText(GateActivity.this, "先开启无障碍服务", Toast.LENGTH_SHORT).show();
                 }
