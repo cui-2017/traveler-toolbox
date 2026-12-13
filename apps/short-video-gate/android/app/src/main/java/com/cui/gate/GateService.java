@@ -626,7 +626,10 @@ public class GateService extends AccessibilityService {
         gateLp.gravity = Gravity.TOP | Gravity.START;
         gateLp.x = 0;
         gateLp.y = 0;
-        gateLp.flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+        // 缺 NOT_TOUCH_MODAL 时，聚焦窗口仍会接收边界外的按下事件，
+        // 底部让出来的手势带会被它抢回去，等于白让
+        gateLp.flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
         gateLp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN;
         try {
             wm.addView(gateRoot, gateLp);
