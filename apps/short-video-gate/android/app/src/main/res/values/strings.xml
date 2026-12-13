@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">闸口</string>
+    <string name="pick_apps">选择要拦的应用</string>
+    <string name="acc_desc">用于识别你何时打开了短视频应用，以便在你进入前先问你一句「这次干什么、看多久」。</string>
+</resources>

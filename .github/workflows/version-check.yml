@@ -1,0 +1,48 @@
+name: version-check
+
+on:
+  push:
+    tags:
+      - '*@*'
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 校验 tag 与脚本 @version 一致
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          NAME="${TAG%@*}"
+          WANT="${TAG##*@}"
+          FILE="scripts/${NAME}/${NAME}.user.js"
+
+          echo "tag        : $TAG"
+          echo "工具名     : $NAME"
+          echo "tag 版本   : $WANT"
+          echo "脚本路径   : $FILE"
+
+          if [ ! -f "$FILE" ]; then
+            echo "::error::找不到 $FILE，tag 中的工具名是否拼错？"
+            exit 1
+          fi
+
+          GOT="$(grep -m1 -E '^//[[:space:]]*@version[[:space:]]+' "$FILE" \
+                 | sed -E 's|^//[[:space:]]*@version[[:space:]]+||' \
+                 | tr -d '[:space:]')"
+
+          echo "文件 @version: $GOT"
+
+          if [ -z "$GOT" ]; then
+            echo "::error::$FILE 缺少 @version 声明"
+            exit 1
+          fi
+
+          if [ "$GOT" != "$WANT" ]; then
+            echo "::error::版本不一致 —— tag 是 $WANT，脚本内是 $GOT。先改 @version 再打 tag。"
+            exit 1
+          fi
+
+          echo "✅ 版本一致"

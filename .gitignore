@@ -1,0 +1,23 @@
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+
+# 依赖 / 构建
+node_modules/
+dist/
+
+# 日志与临时文件
+*.log
+*.tmp
+*.bak
+
+# 本地私有配置（绝不入库）
+*.local
+.env
+cookies*.txt

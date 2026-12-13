@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "rulesVersion": 1,
+  "updatedAt": "2026-12-13",
+
+  "targetApps": [
+    { "pkg": "com.ss.android.ugc.aweme",         "name": "抖音",   "platform": "android", "verified": false },
+    { "pkg": "com.xingin.xhs",                   "name": "小红书", "platform": "android", "verified": false },
+    { "pkg": "tv.danmaku.bili",                  "name": "B站",   "platform": "android", "verified": false },
+    { "pkg": "com.phoenix.read",                 "name": "红果",   "platform": "android", "verified": false },
+    { "pkg": "com.ss.android.ugc.aweme.harmony", "name": "抖音",   "platform": "ohos",    "verified": false },
+    { "pkg": "com.xingin.xhs.harmony",           "name": "小红书", "platform": "ohos",    "verified": false }
+  ],
+
+  "purposes": [
+    { "id": "relax",   "label": "放松一下", "defaultBudgetMin": 10, "countsAsRelax": true },
+    { "id": "learn",   "label": "查点东西", "defaultBudgetMin": 5,  "countsAsRelax": false },
+    { "id": "contact", "label": "找人 / 回消息", "defaultBudgetMin": 5, "countsAsRelax": false },
+    { "id": "other",   "label": "其他",     "defaultBudgetMin": 5,  "countsAsRelax": false }
+  ],
+
+  "budget": {
+    "options": [5, 10, 20, 30],
+    "customMaxMin": 60
+  },
+
+  "note": {
+    "enabled": true,
+    "maxLength": 20
+  },
+
+  "timing": {
+    "gapToleranceSec": 60,
+    "warnStripSeconds": 20,
+    "escalateAfterMin": 3,
+    "maxExtendMin": 20,
+    "maxExtendCount": 3
+  },
+
+  "metrics": {
+    "honestToleranceRatio": 1.2
+  },
+
+  "whitelistPkgs": [],
+
+  "js": {
+    "enabled": false,
+    "platform": "android",
+    "source": "",
+    "timeoutMs": 50
+  }
+}

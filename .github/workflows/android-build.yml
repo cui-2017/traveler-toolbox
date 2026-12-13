@@ -1,0 +1,77 @@
+name: android-build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/short-video-gate/android/**'
+      - '.github/workflows/android-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      # 固定签名：没有它，每次构建都是一把新密钥，覆盖安装必报「签名不一致」。
+      # 显式写到模块目录并由 build.gradle 读取，不再依赖 AGP 的默认密钥路径。
+      - name: Install fixed signing key
+        env:
+          KEY_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEY_B64" ]; then
+            echo "::error::仓库 secret DEBUG_KEYSTORE_B64 未配置或为空，构建已中止（避免产出签名不一致的包）"
+            exit 1
+          fi
+          printf '%s' "$KEY_B64" | base64 -d > apps/short-video-gate/android/keystore.jks
+          ls -l apps/short-video-gate/android/keystore.jks
+          SHA=$("$JAVA_HOME/bin/keytool" -exportcert -keystore apps/short-video-gate/android/keystore.jks                 -alias androiddebugkey -storepass android 2>/dev/null | sha256sum | cut -c1-16)
+          echo "keystore cert sha256(prefix)=$SHA"
+
+      - name: Assemble debug APK
+        working-directory: apps/short-video-gate/android
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          SRC=apps/short-video-gate/android/app/build/outputs/apk/debug/app-debug.apk
+          cp "$SRC" out/app-debug.apk
+          cp "$SRC" "out/short-video-gate-${{ github.run_number }}.apk"
+          ls -lh out/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-video-gate-apk
+          path: out/*.apk
+          if-no-files-found: error
+
+      - name: Publish rolling release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-latest
+          name: 启动闸门 · Android 体验包（自动构建）
+          body: |
+            由 GitHub Actions 自动构建，debug 签名，可直接安装。
+            版本号：build ${{ github.run_number }}　提交：${{ github.sha }}
+          prerelease: true
+          files: out/app-debug.apk
+          fail_on_unmatched_files: true
