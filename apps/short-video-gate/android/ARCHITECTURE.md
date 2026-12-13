@@ -149,6 +149,7 @@ monoPromise = base + min * 60_000L;      // 不是 now + min
 4. **`Switch.setChecked` 要在 `setOnCheckedChangeListener` 之前**
 5. **`PendingIntent` 的 requestCode 要区分**（内容 / ＋5 / 结束 各一个）
 6. **两个 `PendingIntent` 用途不同但 action 相同会互相覆盖**
+7. **闸门窗口不要改小**：曾为「全面屏手势可划走」让出底部手势区，代价是底部露出画面、横屏更挤，且收益仅是多一种退出方式；已回退。闸门必须全屏，出口是界面里的「算了，不看了」
 
 ## 10. 验收清单（每次改完跑一遍）
 
