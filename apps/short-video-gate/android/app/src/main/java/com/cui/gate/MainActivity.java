@@ -950,7 +950,27 @@ public class MainActivity extends Activity {
             col.addView(crashRow);
         }
 
-        ver.setText("版本 0.8.3");
+        // 诊断入口：闸门反复弹出/消失时，用它看最近的前台窗口事件
+        TextView evRow = new TextView(this);
+        evRow.setText("最近事件（诊断用）");
+        evRow.setTextColor(0xFF6F9EE8);
+        evRow.setTextSize(13);
+        evRow.setPadding(0, dp(20), 0, 0);
+        evRow.setClickable(true);
+        evRow.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                String all = GateService.eventLogText();
+                String msg = tailLines(all, 30);
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("最近事件（诊断用）")
+                        .setMessage(msg.length() == 0 ? "没有记录" : msg)
+                        .setPositiveButton("知道了", null)
+                        .show();
+            }
+        });
+        col.addView(evRow);
+
+        ver.setText("版本 0.9.0");
         ver.setTextColor(FAINT);
         ver.setTextSize(12);
         ver.setPadding(0, dp(18), 0, dp(6));
@@ -1258,6 +1278,19 @@ public class MainActivity extends Activity {
             Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
         } catch (Exception ignored) {
         }
+    }
+
+    /** 取文本最后 n 行；诊断日志只给人看最近几条，不整屏铺开 */
+    private static String tailLines(String s, int n) {
+        if (s == null || s.length() == 0) return "";
+        String[] lines = s.split("\n");
+        if (lines.length <= n) return s;
+        StringBuilder sb = new StringBuilder();
+        for (int i = lines.length - n; i < lines.length; i++) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(lines[i]);
+        }
+        return sb.toString();
     }
 
     /** 取不到（没装/被隐藏）返回 null，由调用方决定兜底文案 */

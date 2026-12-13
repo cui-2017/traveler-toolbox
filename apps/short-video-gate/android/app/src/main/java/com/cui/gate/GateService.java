@@ -53,6 +53,25 @@ public class GateService extends AccessibilityService {
     /** 浮层贴边留白 */
     private static final int EDGE_DP = 20;
 
+    /**
+     * 撤门宽限期：闸门显示不到这么久，别的包名的窗口事件一律不撤门。
+     * 横屏游戏（王者荣耀这类）在启动 / 登录 / 加载阶段会不停冒出辅助窗口——
+     * 游戏助手、悬浮球、语音 SDK、应用宝 / 游戏中心 SDK、系统游戏加速服务，
+     * 它们的窗口事件和游戏本体交替到达。按「包名不同就撤门」处理，就会
+     * 撤掉 → 下一个游戏事件又满足三道闸 → 又弹 → 再被撤，形成「弹一两秒就消失」。
+     * 15 秒足够覆盖启动 / 登录 / 加载这一段。
+     */
+    private static final long GATE_GRACE_MS = 15000L;
+    /**
+     * 自愈宽限期：同一个应用 1 分钟内已经被窗口事件撤掉 3 次，说明它周边窗口太杂，
+     * 这次干脆锁 120 秒，让用户有机会把选择做完。
+     */
+    private static final long GATE_GRACE_LOOP_MS = 120000L;
+    /** 循环判定的时间窗：超过这个时长不再算「反复被撤」 */
+    private static final long GATE_LOOP_WINDOW_MS = 60000L;
+    /** 诊断事件缓冲上限，防止长期运行无限长 */
+    private static final int EVENT_LOG_MAX = 80;
+
     private WindowManager wm;
     private SessionStore store;
     private List<String> targets = new ArrayList<>();
@@ -61,6 +80,18 @@ public class GateService extends AccessibilityService {
 
     private String fg = "";
     private String gatePkg = "";
+    /** 闸门真正上屏的单调时刻；宽限期从这一刻起算（addView 成功后才写） */
+    private long gateShownAt;
+    /** 本次闸门实际用的宽限期：默认 GATE_GRACE_MS，反复被撤的应用升级成 GATE_GRACE_LOOP_MS */
+    private long graceForThisGate = GATE_GRACE_MS;
+    /** 闸门最近一次消失的时刻，只给诊断日志判断「刚消失的 10 秒」用 */
+    private long gateGoneAt;
+    /** 自愈计数：同一应用反复被窗口事件撤掉闸门，就把它锁久一点 */
+    private String gateLoopPkg = "";
+    private int gateLoopCount;
+    private long gateLoopAt;
+    /** 诊断事件环形缓冲：只在闸门相关时写，正常使用不占内存 */
+    private final java.util.ArrayDeque<String> eventLog = new java.util.ArrayDeque<>();
     /** 上次弹闸门的单调时刻，用于 1.5 秒防抖（同一个 App 连开几次时不连弹） */
     private long lastGateAt;
     /** endSession("manual") 之后要静音的包：回到它也不再弹门，直到换成别的真应用 */
@@ -83,6 +114,8 @@ public class GateService extends AccessibilityService {
 
     private final Handler h = new Handler(Looper.getMainLooper());
     private Runnable tickR, leaveR, stripTimeR, collapseR, longPressR;
+    /** 宽限期到点复查一次闸门是否该撤（用户可能走了就再没窗口事件了） */
+    private Runnable gateGraceR;
     private boolean warned, escalated, leaveAtScreenOff;
     /** 总开关，关闭时完全不介入 */
     private boolean enabled = true;
@@ -424,9 +457,32 @@ public class GateService extends AccessibilityService {
         // 从桌面再次打开同一个目标 App 时，很多 ROM 不会派发「离开该 App」的事件，
         // fg 仍等于该包名，于是永远不再弹闸门。改由 active / gateRoot / 防抖三道闸判定。
 
-        // 闸门只属于它正在拦的那个 App；用户走了就必须撤掉，否则会盖住桌面/别的应用
+        // 诊断日志只在闸门存在、或刚消失 10 秒内写，平时一条都不记
+        long evNow = SystemClock.elapsedRealtime();
+        boolean logIt = gateRoot != null || (gateGoneAt > 0 && evNow - gateGoneAt < 10000);
+        if (logIt) {
+            logEvent("pkg=" + pkg + " gate=" + (gateRoot != null ? "有" : "无")
+                    + " active=" + (active != null ? "有" : "无"));
+        }
+
+        // 闸门只属于它正在拦的那个 App；用户真的走了才撤掉，否则会盖住桌面/别的应用
         // （removeGate 会把 fg 置空，所以 fg 必须在它之后赋值）
-        if (gateRoot != null && !pkg.equals(gatePkg)) removeGate();
+        // v0.9.0：这里不能「包名不同就撤」——横屏游戏会不停冒出辅助窗口（游戏助手、
+        // 悬浮球、语音 SDK、应用宝 SDK），撤一次又弹一次，用户根本选不完。
+        if (gateRoot != null && !pkg.equals(gatePkg)) {
+            // 只有「真的换到另一个应用」且「闸门已经显示够久」才撤。
+            // 游戏/视频类会不停冒出辅助窗口（游戏助手、悬浮球、语音 SDK），
+            // 按包名不同就撤会造成「弹一下就没」。
+            boolean real = isRealApp(pkg) && !isIme(pkg) && !pkg.equals(getPackageName());
+            long shownFor = SystemClock.elapsedRealtime() - gateShownAt;
+            if (real && shownFor > graceForThisGate) {
+                noteGateLoop();          // 只有这条路径计入「反复被撤」，声明/取消不记
+                if (logIt) logEvent("removed: pkg=" + pkg + " shownFor=" + shownFor + "ms");
+                removeGate();
+            } else if (logIt) {
+                logEvent("kept: pkg=" + pkg + " shownFor=" + shownFor + "ms");
+            }
+        }
         fg = pkg;
 
         // 刚点过「结束」的那个 App：回到它不再弹门，直到用户真的换到别的应用。
@@ -529,6 +585,16 @@ public class GateService extends AccessibilityService {
     private void showGate(String pkg) {
         if (gateRoot != null) return;
         gatePkg = pkg;
+        long nowGate = SystemClock.elapsedRealtime();
+        // 自愈：这个应用 1 分钟内已经被别的包名事件撤掉 3 次 → 它周边辅助窗口太多，
+        // 这次把宽限期提到 120 秒，先把选择做完再说
+        if (gateLoopPkg.equals(pkg) && gateLoopCount >= 3
+                && nowGate - gateLoopAt < GATE_LOOP_WINDOW_MS) {
+            graceForThisGate = GATE_GRACE_LOOP_MS;
+            toast("这个应用窗口太多，闸门这次会停留久一点");
+        } else {
+            graceForThisGate = GATE_GRACE_MS;
+        }
         String label = appLabel(pkg);
         gateRoot = Overlays.gate(this, label, lastSessionText(pkg),
                 new Overlays.OnEnter() {
@@ -545,12 +611,59 @@ public class GateService extends AccessibilityService {
         gateLp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN;
         try {
             wm.addView(gateRoot, gateLp);
+            // 只有真的上屏才开始算宽限期；addView 抛异常时不能给它「已经显示很久」的错觉
+            gateShownAt = SystemClock.elapsedRealtime();
+            gateGoneAt = 0;
+            logEvent("show: pkg=" + pkg + " grace=" + graceForThisGate + "ms");
+            scheduleGateGraceCheck();
         } catch (Exception e) {
             gateRoot = null;
         }
     }
 
+    /**
+     * 宽限期到点复查一次：用户可能真的走了，而走了之后一个窗口事件都没有，
+     * 只靠事件驱动就会把闸门永远留在屏幕上。这里主动看一眼当前应用窗口，
+     * 只有拿到明确的「别的真应用」才撤，拿不到就继续留着。
+     */
+    private void scheduleGateGraceCheck() {
+        cancelGateGraceCheck();
+        gateGraceR = new Runnable() {
+            @Override public void run() {
+                gateGraceR = null;
+                if (gateRoot == null) return;
+                String cur = foregroundByWindows();
+                if (cur.length() == 0 || cur.equals(gatePkg)) return;
+                logEvent("removed: pkg=" + cur + " shownFor="
+                        + (SystemClock.elapsedRealtime() - gateShownAt) + "ms");
+                removeGate();
+            }
+        };
+        h.postDelayed(gateGraceR, graceForThisGate + 300L);
+    }
+
+    private void cancelGateGraceCheck() {
+        if (gateGraceR != null) {
+            h.removeCallbacks(gateGraceR);
+            gateGraceR = null;
+        }
+    }
+
+    /** 只在「因别的包名窗口事件撤门」这条路径上计数；onDeclared / cancelGate 不走这里 */
+    private void noteGateLoop() {
+        if (gateRoot == null || gatePkg.length() == 0) return;
+        long now = SystemClock.elapsedRealtime();
+        if (gateLoopPkg.equals(gatePkg) && now - gateLoopAt < GATE_LOOP_WINDOW_MS) {
+            gateLoopCount++;
+        } else {
+            gateLoopPkg = gatePkg;
+            gateLoopCount = 1;
+            gateLoopAt = now;
+        }
+    }
+
     private void removeGate() {
+        cancelGateGraceCheck();   // 闸门要撤了，到点复查就没意义
         if (gateRoot == null) {
             fg = "";   // 闸门撤掉后清掉前台记录，保证下次窗口事件能重新触发
             return;
@@ -560,12 +673,15 @@ public class GateService extends AccessibilityService {
         } catch (Exception ignored) {
         }
         gateRoot = null;
+        gateGoneAt = SystemClock.elapsedRealtime();   // 日志窗口：刚消失这 10 秒还要记事件
         fg = "";       // 同上：不清空的话，从桌面再进同一个 App 时会被旧的 fg 卡住
     }
 
     private void onDeclared(String purposeId, String purposeLabel, String note, int budgetMin) {
         String targetPkg = gatePkg;
         mutePkg = "";    // 已经重新声明过，静音解除
+        gateLoopPkg = "";   // 用户已经选完了：循环计数归零，否则下次进来会被误判成循环
+        gateLoopCount = 0;
         boolean alreadyForeground = targetPkg.equals(fg);
         try {
             removeGate();
@@ -616,6 +732,8 @@ public class GateService extends AccessibilityService {
         removeGate();
         fg = "";   // 回桌面后前台未知，清空以便下次进入目标 App 时重新触发
         lastGateAt = 0L;   // 复位防抖，否则取消后 1.5 秒内重进会被防抖静默放行
+        gateLoopPkg = "";  // 用户主动取消：循环计数归零，别把下次正常进入当成循环
+        gateLoopCount = 0;
         if (active == null) {
             removeBar();
             removeIndicator();
@@ -1382,6 +1500,34 @@ public class GateService extends AccessibilityService {
         int maxY = sh - selfH;
         if (maxY < top) return top;
         return Math.max(top, Math.min(y, maxY));
+    }
+
+    // ---------- 诊断事件日志 ----------
+
+    /** 记一条诊断事件；只在闸门相关时调用，平时完全不写内存 */
+    private void logEvent(String s) {
+        if (eventLog.size() >= EVENT_LOG_MAX) eventLog.removeFirst();
+        eventLog.addLast(hms() + " " + s);
+    }
+
+    /** HH:mm:ss，只给日志看，不参与任何判定 */
+    private static String hms() {
+        return new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+                .format(new java.util.Date());
+    }
+
+    /** 主页诊断入口调用：最近事件拼成多行文本；没有记录返回 ""（服务没起也返回 ""） */
+    public static String eventLogText() {
+        if (instance == null) return "";
+        java.util.ArrayDeque<String> q = instance.eventLog;
+        if (q.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        java.util.Iterator<String> it = q.iterator();
+        while (it.hasNext()) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(it.next());
+        }
+        return sb.toString();
     }
 
     private void toast(String s) {
