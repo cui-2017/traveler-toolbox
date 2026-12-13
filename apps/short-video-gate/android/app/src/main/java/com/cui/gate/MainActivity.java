@@ -970,7 +970,7 @@ public class MainActivity extends Activity {
         });
         col.addView(evRow);
 
-        ver.setText("版本 0.9.0");
+        ver.setText("版本 0.9.1");
         ver.setTextColor(FAINT);
         ver.setTextSize(12);
         ver.setPadding(0, dp(18), 0, dp(6));

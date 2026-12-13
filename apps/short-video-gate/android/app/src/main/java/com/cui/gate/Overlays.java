@@ -115,13 +115,17 @@ public class Overlays {
         LinearLayout box = new LinearLayout(c);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(c, 22), dp(c, 26), dp(c, 22), dp(c, 20));
-        int w = (int) (c.getResources().getDisplayMetrics().widthPixels * 0.92);
         box.setBackground(round(CARD, 20, c));
 
         // 键盘弹起 / 小屏 / 放大字号时卡片会高过一屏，必须能滚，否则「进入」被键盘挡住滚不回来
         LinearLayout center = new LinearLayout(c);
         center.setGravity(Gravity.CENTER);
-        center.addView(box, new LinearLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 不用固定像素宽：横屏建的门转到竖屏会被左右裁掉。用 MATCH_PARENT + 边距，实时跟随容器
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.leftMargin = dp(c, 14);
+        blp.rightMargin = dp(c, 14);
+        center.addView(box, blp);
         android.widget.ScrollView sc = new android.widget.ScrollView(c);
         sc.setFillViewport(true);                  // 内容不满一屏时撑满 → 卡片仍然居中
         sc.setVerticalScrollBarEnabled(false);

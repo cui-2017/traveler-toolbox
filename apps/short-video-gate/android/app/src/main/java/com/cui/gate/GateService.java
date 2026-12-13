@@ -86,6 +86,7 @@ public class GateService extends AccessibilityService {
     private long graceForThisGate = GATE_GRACE_MS;
     /** 闸门最近一次消失的时刻，只给诊断日志判断「刚消失的 10 秒」用 */
     private long gateGoneAt;
+    private String homePkgCache;
     /** 自愈计数：同一应用反复被窗口事件撤掉闸门，就把它锁久一点 */
     private String gateLoopPkg = "";
     private int gateLoopCount;
@@ -469,21 +470,22 @@ public class GateService extends AccessibilityService {
         // （removeGate 会把 fg 置空，所以 fg 必须在它之后赋值）
         // v0.9.0：这里不能「包名不同就撤」——横屏游戏会不停冒出辅助窗口（游戏助手、
         // 悬浮球、语音 SDK、应用宝 SDK），撤一次又弹一次，用户根本选不完。
+        boolean keptForeign = false;
         if (gateRoot != null && !pkg.equals(gatePkg)) {
-            // 只有「真的换到另一个应用」且「闸门已经显示够久」才撤。
-            // 游戏/视频类会不停冒出辅助窗口（游戏助手、悬浮球、语音 SDK），
-            // 按包名不同就撤会造成「弹一下就没」。
             boolean real = isRealApp(pkg) && !isIme(pkg) && !pkg.equals(getPackageName());
             long shownFor = SystemClock.elapsedRealtime() - gateShownAt;
-            if (real && shownFor > graceForThisGate) {
-                noteGateLoop();          // 只有这条路径计入「反复被撤」，声明/取消不记
-                if (logIt) logEvent("removed: pkg=" + pkg + " shownFor=" + shownFor + "ms");
+            // 回桌面 = 「我今天不选了」，不受宽限期保护，否则会全屏盖住桌面
+            boolean home = real && pkg.equals(homePkg());
+            if (home || (real && shownFor > graceForThisGate)) {
+                if (!home) noteGateLoop();   // 只有「被别的应用挤走」才算反复，回桌面不算
+                if (logIt) logEvent("removed: pkg=" + pkg + " shownFor=" + shownFor + "ms" + (home ? " home" : ""));
                 removeGate();
-            } else if (logIt) {
-                logEvent("kept: pkg=" + pkg + " shownFor=" + shownFor + "ms");
+            } else {
+                if (logIt) logEvent("kept: pkg=" + pkg + " shownFor=" + shownFor + "ms");
+                keptForeign = real;          // 辅助窗口不能覆盖 fg，否则声明时会以为「人不在目标 App」而重拉一次
             }
         }
-        fg = pkg;
+        if (!keptForeign) fg = pkg;
 
         // 刚点过「结束」的那个 App：回到它不再弹门，直到用户真的换到别的应用。
         // 输入法 / systemui 的窗口事件不算离开，否则在抖音里点搜索框就会把静音解除掉。
@@ -618,6 +620,7 @@ public class GateService extends AccessibilityService {
             scheduleGateGraceCheck();
         } catch (Exception e) {
             gateRoot = null;
+            logEvent("show-failed: " + e.getClass().getSimpleName());
         }
     }
 
@@ -632,9 +635,14 @@ public class GateService extends AccessibilityService {
             @Override public void run() {
                 gateGraceR = null;
                 if (gateRoot == null) return;
+                if (paused) return;                       // 锁屏期间不判，交给解锁后的窗口事件
                 String cur = foregroundByWindows();
                 if (cur.length() == 0 || cur.equals(gatePkg)) return;
-                logEvent("removed: pkg=" + cur + " shownFor="
+                // 关键：getWindows() 里最上面的常常是游戏助手/悬浮球，光看「第一个应用窗口」
+                // 会在 15 秒到点时被它们骗走。只要目标应用的窗口还在，就必须留着闸门。
+                if (hasAppWindow(gatePkg)) return;
+                noteGateLoop();                           // 复查撤门也是「反复被撤」，否则 120 秒自愈永远升不上去
+                logEvent("removed(grace): pkg=" + cur + " shownFor="
                         + (SystemClock.elapsedRealtime() - gateShownAt) + "ms");
                 removeGate();
             }
@@ -680,6 +688,7 @@ public class GateService extends AccessibilityService {
     private void onDeclared(String purposeId, String purposeLabel, String note, int budgetMin) {
         String targetPkg = gatePkg;
         mutePkg = "";    // 已经重新声明过，静音解除
+        gateGoneAt = 0;  // 声明后不要再记 10 秒旧日志，免得把有用记录挤掉
         gateLoopPkg = "";   // 用户已经选完了：循环计数归零，否则下次进来会被误判成循环
         gateLoopCount = 0;
         boolean alreadyForeground = targetPkg.equals(fg);
@@ -1554,6 +1563,40 @@ public class GateService extends AccessibilityService {
             if (imm == null) return false;
             for (android.view.inputmethod.InputMethodInfo m : imm.getEnabledInputMethodList()) {
                 if (m.getPackageName().equals(pkg)) return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    /** 桌面包名：回桌面要立刻撤门，不能等宽限期 */
+    private String homePkg() {
+        if (homePkgCache != null) return homePkgCache;
+        String p = "";
+        try {
+            Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+            android.content.pm.ResolveInfo ri =
+                    getPackageManager().resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY);
+            if (ri != null && ri.activityInfo != null) p = ri.activityInfo.packageName;
+        } catch (Exception ignored) {
+        }
+        homePkgCache = p;
+        return p;
+    }
+
+    /** 目标应用的窗口是否还在（只是被辅助窗口盖住时，不能撤门） */
+    private boolean hasAppWindow(String pkg) {
+        try {
+            java.util.List<android.view.accessibility.AccessibilityWindowInfo> ws = getWindows();
+            if (ws == null) return false;
+            for (android.view.accessibility.AccessibilityWindowInfo w : ws) {
+                if (w == null || w.getType()
+                        != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                android.view.accessibility.AccessibilityNodeInfo r = w.getRoot();
+                if (r == null) continue;
+                CharSequence p = r.getPackageName();
+                r.recycle();
+                if (p != null && pkg.contentEquals(p)) return true;
             }
         } catch (Exception ignored) {
         }
