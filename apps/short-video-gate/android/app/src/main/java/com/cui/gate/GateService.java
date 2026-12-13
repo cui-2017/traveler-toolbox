@@ -414,6 +414,16 @@ public class GateService extends AccessibilityService {
         if (bar != null && barLp != null) {
             h.post(reClamp);
         }
+        if (gateRoot != null && gateLp != null) {
+            gateLp.height = Math.max(dp(240), screenH() - bottomInset());
+            gateLp.width = WindowManager.LayoutParams.MATCH_PARENT;
+            gateLp.x = 0;
+            gateLp.y = 0;
+            try {
+                wm.updateViewLayout(gateRoot, gateLp);
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     @Override
@@ -608,7 +618,14 @@ public class GateService extends AccessibilityService {
                     @Override public void run() { cancelGate(); }
                 });
 
-        gateLp = baseParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
+        // 闸门不能铺满整屏：全面屏的「上滑回桌面」从屏幕最底部起手，
+        // 全屏窗口会把那条手势带一起吃掉，用户就被关在闸门里了。
+        // 高度让出底部系统手势/导航区，顶部对齐，视觉上几乎看不出差别。
+        gateLp = baseParams(WindowManager.LayoutParams.MATCH_PARENT,
+                Math.max(dp(240), screenH() - bottomInset()));
+        gateLp.gravity = Gravity.TOP | Gravity.START;
+        gateLp.x = 0;
+        gateLp.y = 0;
         gateLp.flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
         gateLp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN;
         try {
@@ -1601,6 +1618,30 @@ public class GateService extends AccessibilityService {
         } catch (Exception ignored) {
         }
         return false;
+    }
+
+    /** 底部被系统占掉的高度：导航栏 / 全面屏手势带，取两者较大值 */
+    private int bottomInset() {
+        int nav = 0;
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowManager wmgr = (WindowManager) getSystemService(WINDOW_SERVICE);
+                WindowInsets in = wmgr.getCurrentWindowMetrics().getWindowInsets();
+                nav = Math.max(
+                        in.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom,
+                        in.getInsetsIgnoringVisibility(WindowInsets.Type.systemGestures()).bottom);
+            }
+        } catch (Exception ignored) {
+        }
+        if (nav <= 0) {
+            try {
+                int id = getResources().getIdentifier("navigation_bar_height", "dimen", "android");
+                if (id > 0) nav = getResources().getDimensionPixelSize(id);
+            } catch (Exception ignored) {
+            }
+        }
+        if (nav <= 0) nav = dp(24);
+        return nav;
     }
 
     private String appLabel(String pkg) {
