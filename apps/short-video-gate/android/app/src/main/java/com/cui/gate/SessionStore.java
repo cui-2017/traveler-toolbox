@@ -20,6 +20,12 @@ public class SessionStore {
     public static class Session {
         public String id;
         public String appPkg;       // 应用会话 = 包名；网页会话 = "web:" + host
+        /**
+         * 「现在人在哪个目标应用里」。一段会话覆盖整个目标应用集合：在 A 声明后切到 B 不结束、
+         * 不重问，只把这里改成 B（显示用）。统计仍只归 appPkg，避免一次使用被算两遍。
+         * 旧记录没有这个字段，fromJson 回落到 appPkg。
+         */
+        public String lastPkg;
         public String purposeId;
         public String purposeLabel;
         public String note = "";
@@ -62,6 +68,7 @@ public class SessionStore {
             try {
                 o.put("id", id);
                 o.put("appPkg", appPkg);
+                o.put("lastPkg", lastPkg == null || lastPkg.length() == 0 ? appPkg : lastPkg);
                 o.put("purposeId", purposeId);
                 o.put("purposeLabel", purposeLabel);
                 o.put("note", note == null ? "" : note);
@@ -83,6 +90,9 @@ public class SessionStore {
             Session s = new Session();
             s.id = o.optString("id");
             s.appPkg = o.optString("appPkg");
+            // 向后兼容：0.10.3 及更早的记录没有 lastPkg，视为「一直在发起这次会话的应用里」
+            s.lastPkg = o.optString("lastPkg");
+            if (s.lastPkg == null || s.lastPkg.length() == 0) s.lastPkg = s.appPkg;
             s.purposeId = o.optString("purposeId");
             s.purposeLabel = o.optString("purposeLabel");
             s.note = o.optString("note");

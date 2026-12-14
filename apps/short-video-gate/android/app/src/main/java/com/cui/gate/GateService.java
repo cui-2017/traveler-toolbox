@@ -218,6 +218,39 @@ public class GateService extends AccessibilityService {
         return "forceEnd";
     }
 
+    /**
+     * 会话中途在目标应用之间互切：只更新「现在这个应用是谁」（lastPkg），
+     * 不结束会话、不重问、不重算 —— 一段会话覆盖整个目标应用集合，总时间固定。
+     * 统计口径不变：这段只归 active.appPkg（发起会话的那个应用），见 ARCHITECTURE §6。
+     */
+    private void setCurrentApp(String pkg) {
+        if (active == null || active.isWeb()) return;   // 网页会话没有「当前应用」这回事
+        if (pkg == null || pkg.length() == 0) return;
+        if (pkg.equals(active.lastPkg)) return;
+        active.lastPkg = pkg;
+        fg = pkg;                  // 别让离开判定还盯在旧应用上
+        store.saveSessions(sessions);
+        updateIndicator();         // 球/胶囊/计时条/通知上的应用名一起换
+    }
+
+    /**
+     * 「现在人在哪个应用」的显示名：只有会话中途换过别的目标应用才返回非空。
+     * 没换过（lastPkg 为空或就是 appPkg）返回 ""，调用方保持原有文案不变。
+     */
+    private String currentAppLabel() {
+        if (active == null || active.isWeb()) return "";
+        String p = active.lastPkg;
+        if (p == null || p.length() == 0 || p.equals(active.appPkg)) return "";
+        String l = appLabel(p);
+        return l == null ? "" : l;
+    }
+
+    /** 主页「当前会话」卡用：互切后的当前应用名；没换过返回 ""（保持原样不加应用名） */
+    public static String activeAppName() {
+        if (instance == null || instance.active == null) return "";
+        return instance.currentAppLabel();
+    }
+
     /** 主页开关调用：立即生效，关掉时顺手收掉正在进行的会话与所有浮层 */
     public static void applyEnabled(boolean on) {
         if (instance == null) return;
@@ -271,7 +304,8 @@ public class GateService extends AccessibilityService {
     /** 从目标列表移除某个应用时调用：正在计时就立刻结掉，不留静默跑动的会话 */
     public static void dropSessionFor(String pkg) {
         if (instance == null || instance.active == null) return;
-        if (!pkg.equals(instance.active.appPkg)) return;
+        // 一段会话可能覆盖多个应用：当前所在的 lastPkg 也要能结账
+        if (!pkg.equals(instance.active.appPkg) && !pkg.equals(instance.active.lastPkg)) return;
         instance.endSession("removed");   // 不是 manual：不要把人拽回主页
     }
 
@@ -599,14 +633,20 @@ public class GateService extends AccessibilityService {
         if (targets.contains(pkg)) {
             cancelLeave();
             if (active != null) {
-                // 闸一：已有会话。同一个 App 的重复事件直接放行；
-                // 换到另一个目标 App 就先把上一个结掉，再走下面重新问
+                // 闸一：已有会话。同一个 App 的重复事件直接放行。
                 if (active.appPkg.equals(pkg)) {
+                    // A→B→A：切回发起这次会话的那个应用，显示名也跟着回来
+                    if (active.lastPkg != null && !active.lastPkg.equals(pkg)) setCurrentApp(pkg);
                     // 卡片可能被通知栏/输入法挤掉，回到这个 App 时补回来
                     if (escalated && cardRoot == null) showCard();
                     return;
                 }
-                endSession("left");
+                // v0.10.4：目标应用之间互切是**同一段连续使用**——总时间固定，
+                // 不结束旧会话、不弹新闸门、不重算，只把「现在在哪」换成新包名。
+                // 网页会话与手机前台无关（本函数开头已早退），这里只兜底不顶掉它。
+                if (active.isWeb()) return;
+                setCurrentApp(pkg);
+                return;
             }
             if (gateRoot != null) return;            // 闸二：闸门已经在显示
             long now = SystemClock.elapsedRealtime();
@@ -615,7 +655,7 @@ public class GateService extends AccessibilityService {
             showGate(pkg);
         } else {
             // 离开目标 App：撤掉提醒类浮层，60 秒后判结束
-            if (active != null && !active.appPkg.equals(pkg)) {
+            if (active != null) {
                 removeStrip();
                 removeCard();
                 // 去掉了「fg 没变就 return」这层去重，非目标包名的重复事件会一直进来，
@@ -631,7 +671,9 @@ public class GateService extends AccessibilityService {
         cancelLeave();
         leaveR = new Runnable() {
             @Override public void run() {
-                if (active != null && (leaveAtScreenOff || !active.appPkg.equals(fg))) endSession("left");
+                // 判「离开」看的是集合：只要前台还是任一目标应用，这段使用就没断
+                boolean stillInScope = fg != null && targets.contains(fg);
+                if (active != null && (leaveAtScreenOff || !stillInScope)) endSession("left");
             }
         };
         h.postDelayed(leaveR, 60_000L);
@@ -812,6 +854,7 @@ public class GateService extends AccessibilityService {
             SessionStore.Session s = new SessionStore.Session();
             s.id = nowWall + "-" + (int) (Math.random() * 900 + 100);
             s.appPkg = targetPkg;
+            s.lastPkg = targetPkg;   // 刚声明时人就发起这段会话的应用里
             s.purposeId = purposeId;
             s.purposeLabel = purposeLabel;
             s.note = note;
@@ -958,7 +1001,11 @@ public class GateService extends AccessibilityService {
         int used = (int) (Math.max(0, now - monoStart) / 60_000L);
         int budget = (int) Math.max(1, (monoPromise - monoStart) / 60_000L);
         boolean warn = now >= monoPromise;
-        if (ind != null) Overlays.indicatorState(this, ind, active.purposeLabel, used, budget, warn);
+        // 中途换过应用就显示「现在这个」，没换过仍用用途——浮层上只出现一个名字
+        String who = currentAppLabel();
+        if (who.length() > 4) who = who.substring(0, 4);   // 96dp 胶囊放不下长应用名，截断免得吃掉分钟数
+        String name = who.length() > 0 ? who : active.purposeLabel;
+        if (ind != null) Overlays.indicatorState(this, ind, name, used, budget, warn);
         if (bar != null) updateBarText();
         if (SessionStore.SHAPE_NOTIFY.equals(shape) || active.isWeb()) notifyTimer();
     }
@@ -1259,11 +1306,14 @@ public class GateService extends AccessibilityService {
         if (bar == null || active == null) return;
         long used = Math.max(0, (SystemClock.elapsedRealtime() - monoStart) / 60_000L);
         int budget = (int) ((monoPromise - monoStart) / 60_000L);
+        // 互切后先说清「现在在哪个应用」，再是用途与时长；没换过就保持原样
+        String who = currentAppLabel();
+        String prefix = who.length() > 0 ? who + " · " : "";
         if (used > budget) {
-            bar.label.setText(active.purposeLabel + " · 已 " + used + " / 承诺 " + budget + " · 超 " + (used - budget) + " 分");
+            bar.label.setText(prefix + active.purposeLabel + " · 已 " + used + " / 承诺 " + budget + " · 超 " + (used - budget) + " 分");
             bar.label.setTextColor(0xFFFF8A8A);
         } else {
-            bar.label.setText(active.purposeLabel + " · 已 " + used + " / 承诺 " + budget + " 分钟");
+            bar.label.setText(prefix + active.purposeLabel + " · 已 " + used + " / 承诺 " + budget + " 分钟");
             bar.label.setTextColor(0xFFF2F2F2);
         }
         // 已达续时上限就撤掉「＋5」，不让一个写着加时的按钮去做结束的事
@@ -1299,9 +1349,12 @@ public class GateService extends AccessibilityService {
 
             Notification.Builder b = new Notification.Builder(this, CH_TIMER);
             b.setSmallIcon(android.R.drawable.ic_menu_recent_history);
+            // 互切后标题说清现在在哪个应用；没换过就保持原样（一个名字都不多）
+            String who = currentAppLabel();
+            String title = who.length() > 0 ? who + " · " + active.purposeLabel : active.purposeLabel;
             // 超时只在文案上体现（LOW channel 不能染红，也不能自己每秒改）
-            b.setContentTitle(warn ? active.purposeLabel + " · " + used + "/" + budget + " 分"
-                    : active.purposeLabel + " · " + used + " / " + budget + " 分");
+            b.setContentTitle(warn ? title + " · " + used + "/" + budget + " 分"
+                    : title + " · " + used + " / " + budget + " 分");
             b.setContentText(warn ? "已经超过承诺的 " + budget + " 分钟，点这里结束"
                     : "承诺 " + budget + " 分钟，点开可以结束或续时");
             b.setOngoing(true);
@@ -1454,22 +1507,24 @@ public class GateService extends AccessibilityService {
                 // 网页会话跟手机前台无关，整段跳过（省一次 getWindows 遍历）。
                 if (!web) {
                     String realFg = foregroundByWindows();
-                    if (realFg.length() == 0 || realFg.equals(active.appPkg)
-                            || !isRealApp(realFg) || isIme(realFg)) {
+                    if (realFg.length() == 0 || !isRealApp(realFg) || isIme(realFg)) {
+                        // 拿不到明确的前台应用（探针被限制 / 只有输入法窗口）：不判离开，等下一轮
                         probePkg = "";
                         probeHits = 0;
-                        // 人又在目标 App 里了（可能没派发窗口事件）：撤掉离开倒计时，
-                        // 否则 fg 还停在 launcher 上，60 秒后会把一段正在用的会话结掉
-                        if (realFg.equals(active.appPkg)) {
-                            fg = realFg;
-                            cancelLeave();
-                        }
+                    } else if (targets.contains(realFg)) {
+                        // 仍在目标应用集合内（可能就是刚切过去的另一个目标 App）：
+                        // 同一段连续使用，撤掉离开倒计时，只把「现在在哪」换一下
+                        probePkg = "";
+                        probeHits = 0;
+                        fg = realFg;
+                        setCurrentApp(realFg);
+                        cancelLeave();
                     } else if (realFg.equals(probePkg)) {
                         probeHits++;
                         // 连拍两次才动手：通知栏下拉、悬浮窗这类一闪而过的窗口不该被判成离开
                         if (probeHits >= 2) {
                             // fg 可能还停在旧值上（没有离开事件），先纠正，
-                            // 否则 leaveR 里那句 !active.appPkg.equals(fg) 永远为假、白等一场
+                            // 否则 leaveR 里那句「fg 还在集合里」永远为真、白等一场
                             fg = realFg;
                             removeStrip();
                             removeCard();
@@ -1560,8 +1615,9 @@ public class GateService extends AccessibilityService {
 
     private void showCard() {
         if (cardRoot != null || active == null) return;
-        // 已经不在目标 App 里就别弹，否则会在微信/桌面上扣一个黑框
-        if (!fg.equals(active.appPkg)) return;
+        // 已经不在任何目标应用里就别弹，否则会在微信/桌面上扣一个黑框。
+        // 判集合：目标应用之间互切仍算「人还在里面」
+        if (!targets.contains(fg)) return;
         removeStrip();
 
         long used = Math.max(0, (SystemClock.elapsedRealtime() - monoStart) / 60_000L);
@@ -1638,6 +1694,8 @@ public class GateService extends AccessibilityService {
                 + " 分 · 实际 " + used + " 分" + (active.extendCount > 0 ? " · 续 " + active.extendCount + " 次" : "");
         String msg = "本次 " + summary;
         String endedPkg = active.appPkg;
+        // 中途换过应用：静音要压住「最后停留的那个」，否则回到 B 立刻重弹门
+        String endedLast = active.lastPkg;
         active = null;
         probePkg = "";
         probeHits = 0;
@@ -1660,7 +1718,7 @@ public class GateService extends AccessibilityService {
         boolean webEnded = endedPkg != null && endedPkg.startsWith(WEB_PREFIX);
         if ("manual".equals(reason) && !webEnded) {
             // 结束之后又回到这个 App，不该再问一遍；等真的换到别的应用再解除
-            mutePkg = endedPkg;
+            mutePkg = (endedLast == null || endedLast.length() == 0) ? endedPkg : endedLast;
             muteUntil = SystemClock.elapsedRealtime() + 8000;   // 覆盖「结束→看小结→返回」这条路径
             try {
                 Intent i = new Intent(this, MainActivity.class);

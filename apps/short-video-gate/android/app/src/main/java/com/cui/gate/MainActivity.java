@@ -1179,7 +1179,7 @@ public class MainActivity extends Activity {
         });
         col.addView(evRow);
 
-        ver.setText("版本 0.10.3");
+        ver.setText("版本 0.10.4");
         ver.setTextColor(FAINT);
         ver.setTextSize(12);
         ver.setPadding(0, dp(18), 0, dp(6));
@@ -1290,7 +1290,13 @@ public class MainActivity extends Activity {
             if (site.length() == 0) site = "网页";
             head = site + " · 正在计时";
         } else {
-            body = "正在计时：" + body;
+            String who = GateService.activeAppName();
+            if (who.length() > 0) {
+                // 会话中途换到另一个目标应用：同一段计时，只是标题说清现在在哪个应用
+                head = who + " · 正在计时";
+            } else {
+                body = "正在计时：" + body;
+            }
         }
 
         activeHost.setVisibility(View.VISIBLE);
