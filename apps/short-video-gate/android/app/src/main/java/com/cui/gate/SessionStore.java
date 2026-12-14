@@ -179,6 +179,15 @@ public class SessionStore {
     // ---------- 计时形态 ----------
 
     /** 只会返回 ball / pill / notify；脏数据一律回落到 ball */
+    /** 通知权限只问一次，避免每次冷启动都弹 */
+    public boolean notifyAsked() {
+        return sp.getBoolean("notify_asked", false);
+    }
+
+    public void setNotifyAsked(boolean v) {
+        sp.edit().putBoolean("notify_asked", v).apply();
+    }
+
     public String getShape() {
         return normalizeShape(sp.getString(K_SHAPE, SHAPE_BALL));
     }

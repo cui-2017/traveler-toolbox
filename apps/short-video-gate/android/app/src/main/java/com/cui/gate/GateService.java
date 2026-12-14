@@ -43,8 +43,9 @@ public class GateService extends AccessibilityService {
     private static final String CH_TIMER = "gate.timer";
     private static final int NOTIF_ID = 2001;
     /** 到点提醒（网页会话专用）：单独一条，可以被手动划掉，也不影响常驻那条 */
-    private static final String CH_DEADLINE = "gate.deadline";
+    private static final String CH_DEADLINE = "gate.deadline2";   // 换过 id：渠道属性创建后不可修改
     private static final int NOTIF_ID_DEADLINE = 2002;
+    private static final int NOTIF_ID_DEBUG = 2003;   // 「测试到点提醒」专用
     /** 网页会话的 appPkg 前缀：「web:」+ host，永远不出现在 targets 里，所以不参与 targets 判断 */
     static final String WEB_PREFIX = "web:";
     /** 网页会话兜底上限：承诺时间再加 2 小时就自动结账，避免忘关后记成 10 小时 */
@@ -272,6 +273,33 @@ public class GateService extends AccessibilityService {
         if (instance == null || instance.active == null) return;
         if (!pkg.equals(instance.active.appPkg)) return;
         instance.endSession("removed");   // 不是 manual：不要把人拽回主页
+    }
+
+    /** 设置里的「测试到点提醒」：不等真实到点，立刻发一条，用于验证权限与震动是否生效 */
+    public static boolean debugDeadline() {
+        if (instance == null) return false;
+        NotificationManager nm = (NotificationManager) instance.getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null || !instance.canNotify()) return false;
+        instance.ensureDeadlineChannel(nm);
+        try {
+            PendingIntent pi = PendingIntent.getActivity(instance, 7,
+                    new Intent(instance, MainActivity.class)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            Notification.Builder b = new Notification.Builder(instance, CH_DEADLINE);
+            b.setSmallIcon(android.R.drawable.ic_menu_recent_history);
+            b.setContentTitle("测试 · 时间到了");
+            b.setContentText("这条是测试通知。如果它震了，说明到点提醒正常。");
+            b.setAutoCancel(true);
+            b.setCategory(Notification.CATEGORY_REMINDER);
+            b.setVibrate(new long[]{0, 400, 180, 400});
+            b.setDefaults(Notification.DEFAULT_VIBRATE);
+            b.setContentIntent(pi);
+            nm.notify(NOTIF_ID_DEBUG, b.build());   // 独立 id：不能顶掉真实到点那条（它带两个按钮）
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** 通知 action 用：服务被杀时也要能把常驻通知和到点提醒都撤掉 */
@@ -861,22 +889,29 @@ public class GateService extends AccessibilityService {
     private void showIndicator() {
         cancelCollapse();
         if (active == null) return;
-        if (SessionStore.SHAPE_NOTIFY.equals(shape)) {
+        // 网页会话必须走通知：你在电脑前看，手机上盖一个胶囊没有意义，还挡屏幕
+        boolean web = active.isWeb();
+        if (web || SessionStore.SHAPE_NOTIFY.equals(shape)) {
             removeFloat();
             if (canNotify()) {
                 notifyTimer();
                 return;
             }
-            // 通知权限没了就降级，绝不能让计时在屏幕上彻底消失
-            shape = SessionStore.SHAPE_BALL;
-            store.setShape(shape);
-            toast("没有通知权限，先用小球");
+            if (!web) {
+                // 通知权限没了就降级，绝不能让计时在屏幕上彻底消失。
+                // 只改内存不写库：用户的「常驻通知」偏好不该被这次降级永久改掉
+                shape = SessionStore.SHAPE_BALL;
+                toast("没有通知权限，先用小球");
+            } else {
+                // 网页会话没权限时退回球，同时明确告诉他去哪儿开
+                toast("打开通知权限，锁屏才能看到网页计时");
+            }
         }
         if (ind != null) {
             updateIndicator();
             return;
         }
-        boolean pill = SessionStore.SHAPE_PILL.equals(shape);
+        boolean pill = !web && SessionStore.SHAPE_PILL.equals(shape);   // 网页会话不适用胶囊
         ind = Overlays.indicator(this, pill);
         int w = dp(Overlays.BALL_DP);
         int hgt = dp(Overlays.BALL_DP);
@@ -925,7 +960,7 @@ public class GateService extends AccessibilityService {
         boolean warn = now >= monoPromise;
         if (ind != null) Overlays.indicatorState(this, ind, active.purposeLabel, used, budget, warn);
         if (bar != null) updateBarText();
-        if (SessionStore.SHAPE_NOTIFY.equals(shape)) notifyTimer();
+        if (SessionStore.SHAPE_NOTIFY.equals(shape) || active.isWeb()) notifyTimer();
     }
 
     /** 单击球/胶囊 → 展开成那条计时条；6 秒无操作自己收回 */
@@ -1322,10 +1357,10 @@ public class GateService extends AccessibilityService {
      * 为什么必须单独一条：网页会话的显示形态可能是球/胶囊，用户锁着屏看电脑时
      * 浮层根本看不见；常驻那条是 LOW 的静音通知，不该拿它当提醒。
      */
-    private void notifyDeadline() {
-        if (active == null || !active.isWeb()) return;
+    private boolean notifyDeadline() {
+        if (active == null || !active.isWeb()) return false;
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        if (nm == null || !canNotify()) return;
+        if (nm == null || !canNotify()) return false;
         ensureDeadlineChannel(nm);
         int budget = (int) Math.max(1, (monoPromise - monoStart) / 60_000L);
         String site = active.siteName == null || active.siteName.length() == 0
@@ -1354,25 +1389,37 @@ public class GateService extends AccessibilityService {
             b.setContentIntent(pi);
             b.setCategory(Notification.CATEGORY_REMINDER);
             b.setVisibility(Notification.VISIBILITY_PUBLIC);
+            // 渠道已 enableVibration(true)，这里再显式写一遍：部分 ROM 只认通知自带的 pattern
+            b.setVibrate(new long[]{0, 400, 180, 400});
+            b.setDefaults(Notification.DEFAULT_VIBRATE);
             Icon endIcon = Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel);
             Icon plusIcon = Icon.createWithResource(this, android.R.drawable.ic_menu_add);
             b.addAction(new Notification.Action.Builder(endIcon, "停止", endPi).build());
             b.addAction(new Notification.Action.Builder(plusIcon, "＋5 分钟", plusPi).build());
+            // 渠道被单独关掉时 notify 也会静默失败，先看一下 importance
+            NotificationChannel ch = nm.getNotificationChannel(CH_DEADLINE);
+            if (ch != null && ch.getImportance() == NotificationManager.IMPORTANCE_NONE) return false;
             nm.notify(NOTIF_ID_DEADLINE, b.build());
+            return true;
         } catch (Exception ignored) {
-            // 没有通知权限时 notify 会被静默丢弃，但计时不受影响
+            return false;   // 没有通知权限时 notify 会被静默丢弃，但计时不受影响
         }
     }
 
     /** 到点提醒 channel：HIGH + 默认静音（不响铃）+ 震动，只建一次 */
     private void ensureDeadlineChannel(NotificationManager nm) {
+        try {
+            nm.deleteNotificationChannel("gate.deadline");   // 清掉 0.10.1 建过的孤儿渠道
+        } catch (Exception ignored) {
+        }
         if (deadlineChannelReady) return;
         try {
             NotificationChannel ch = new NotificationChannel(CH_DEADLINE, "到点提醒",
-                    NotificationManager.IMPORTANCE_HIGH);
+                    NotificationManager.IMPORTANCE_HIGH);   // HIGH 才有横幅；声音在下面关掉
             ch.setDescription("到点提醒");
             ch.setSound(null, null);       // 默认不响铃：凌晨到点也别把全家吵醒
             ch.enableVibration(true);
+            ch.setVibrationPattern(new long[]{0, 400, 180, 400});   // 26+ 只认渠道层的 pattern
             ch.setShowBadge(true);
             nm.createNotificationChannel(ch);
             deadlineChannelReady = true;
@@ -1384,7 +1431,7 @@ public class GateService extends AccessibilityService {
     private void cancelDeadlineNotification() {
         try {
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-            if (nm != null) nm.cancel(NOTIF_ID_DEADLINE);
+            if (nm != null) { nm.cancel(NOTIF_ID_DEADLINE); nm.cancel(NOTIF_ID_DEBUG); }
         } catch (Exception ignored) {
         }
     }
@@ -1448,8 +1495,7 @@ public class GateService extends AccessibilityService {
                     // 网页会话：浮层可能被锁屏挡住 / 形态是通知，到点必须单独发一条提醒。
                     // 但通知权限被拒时 notifyDeadline 会直接返回，那时必须退回提示条，不能完全无声
                     if (web) {
-                        if (canNotify()) notifyDeadline();
-                        else showStrip();
+                        if (!notifyDeadline()) showStrip();   // 发不出去就退回提示条，绝不无声
                     } else {
                         showStrip();
                     }

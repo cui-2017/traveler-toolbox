@@ -138,9 +138,54 @@ public class MainActivity extends Activity {
         // 进程被杀可能留下 endAt=0 的记录，先收尾，避免列表出现假的「进行中」
         new SessionStore(this).closeOrphans();
         installCrashLogger();
+
+        // 通知权限等视图挂上之后再要：个别 ROM 在 setContentView 之前弹会被丢掉
+        root.post(new Runnable() {
+            @Override public void run() { askNotifyOnce(); }
+        });
     }
 
-    /** 把未捕获异常的堆栈写到应用私有目录，设置栏可以读出来 */
+    /** 通知权限是网页计时的命门：网页会话只用通知，没权限就看不到。安装后要一次 */
+    private void askNotifyOnce() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 33) return;
+            if (checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                    == PackageManager.PERMISSION_GRANTED) return;
+            SessionStore st = new SessionStore(this);
+            if (st.notifyAsked()) return;      // 只问一次，别每次冷启动都弹
+            st.setNotifyAsked(true);
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1002);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 永久拒绝后，系统不再弹框；只能把人送到通知设置页 */
+    private void openNotifySettings() {
+        try {
+            Intent i = new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName())
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            toast("去系统设置 → 应用 → 闸口 → 通知，手动打开");
+        }
+    }
+
+    private boolean canPostNotify() {
+        try {
+            android.app.NotificationManager nm =
+                    (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm == null || !nm.areNotificationsEnabled()) return false;
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                return checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                        == PackageManager.PERMISSION_GRANTED;
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private void installCrashLogger() {
         final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
@@ -190,6 +235,11 @@ public class MainActivity extends Activity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         // 通知权限刚授予：补发一次常驻通知，不用等下一次 tick
+        if (requestCode == 1002) {
+            GateService.applyShape();   // web 会话本该用通知，拿到权限立刻切过去
+            render();
+            return;
+        }
         if (requestCode == 1001) {
             boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             // 授权结果决定落哪个形态：给了就真用通知，拒了就退回小球
@@ -651,6 +701,24 @@ public class MainActivity extends Activity {
 
         col.addView(note("在电脑上看的时候，这里点一下开始记"));
 
+        if (!canPostNotify()) {
+            TextView warn = new TextView(this);
+            warn.setText("通知没开：网页计时只在通知里显示，锁屏就看不到了。点这里开启");
+            warn.setTextColor(0xFFFF9E9E);
+            warn.setTextSize(12.5f);
+            warn.setPadding(dp(2), dp(2), dp(2), dp(10));
+            warn.setClickable(true);
+            warn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (new SessionStore(MainActivity.this).notifyAsked()) {
+                        openNotifySettings();   // 已经问过还没开：只能去系统设置
+                    }
+                    else askNotifyOnce();
+                }
+            });
+            col.addView(warn);
+        }
+
         List<SessionStore.WebSite> sites = store.getWebSiteList();
         if (sites.isEmpty()) {
             col.addView(emptyBox("还没有网页站点",
@@ -985,6 +1053,21 @@ public class MainActivity extends Activity {
         col.addView(shapeRow(SessionStore.SHAPE_PILL, "胶囊", "一个小圆点 + 放松 · 12′", cur));
         col.addView(shapeRow(SessionStore.SHAPE_NOTIFY, "常驻通知", "屏幕上不盖东西，只留一条通知", cur));
 
+        // 测试到点提醒：验证通知权限与震动，不用等真实到点
+        Button deadlineTest = btn("测试到点提醒（会震一下）");
+        deadlineTest.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (!GateService.isRunning()) {
+                    toast("无障碍服务没在运行，先开启它");
+                    return;
+                }
+                if (!GateService.debugDeadline()) {
+                    toast("发不出来：通知权限被关了，去系统设置里打开");
+                }
+            }
+        });
+        col.addView(deadlineTest);
+
         // 立即测试：诊断入口只放在这里
         final List<String> targets = store.getTargets();
         TextView test = new TextView(this);
@@ -1096,7 +1179,7 @@ public class MainActivity extends Activity {
         });
         col.addView(evRow);
 
-        ver.setText("版本 0.10.1");
+        ver.setText("版本 0.10.3");
         ver.setTextColor(FAINT);
         ver.setTextSize(12);
         ver.setPadding(0, dp(18), 0, dp(6));
