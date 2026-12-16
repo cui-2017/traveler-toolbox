@@ -433,9 +433,31 @@ public class GateService extends AccessibilityService {
         }
     };
 
-    /** 暂停 → 恢复。SCREEN_ON 与「窗口事件说明屏幕已亮」两条路都走这里 */
+    /**
+     * 真正解锁（划掉锁屏）才会来。只靠 SCREEN_ON 不够：通知/抬手亮屏也会发 SCREEN_ON，
+     * 那时屏幕还锁着，若被当成就「回来了」会把 5 分钟阈值反复清零，锁屏再久也不结束。
+     */
+    private final BroadcastReceiver userPresentRx = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) {
+            resumeFromPause();
+        }
+    };
+
+    /** 还在锁屏界面（哪怕屏亮了）？很多机器一条通知就会亮屏发 SCREEN_ON，不能当成用户回来了 */
+    private boolean keyguardLocked() {
+        try {
+            android.app.KeyguardManager km =
+                    (android.app.KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+            return km != null && km.isKeyguardLocked();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 暂停 → 恢复。SCREEN_ON / USER_PRESENT / 窗口事件 三条路都走这里；仍在锁屏则不动 */
     private void resumeFromPause() {
         if (!paused) return;
+        if (keyguardLocked()) return;   // 通知亮屏不算「人回来了」，暂停继续累计
         long d = Math.max(0, SystemClock.elapsedRealtime() - pausedAt);
         paused = false;
         if (active == null) return;
@@ -500,6 +522,10 @@ public class GateService extends AccessibilityService {
             registerReceiver(screenOnRx, new IntentFilter(Intent.ACTION_SCREEN_ON));
         } catch (Exception ignored) {
         }
+        try {
+            registerReceiver(userPresentRx, new IntentFilter(Intent.ACTION_USER_PRESENT));
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -547,6 +573,10 @@ public class GateService extends AccessibilityService {
             unregisterReceiver(screenOnRx);
         } catch (Exception ignored) {
         }
+        try {
+            unregisterReceiver(userPresentRx);
+        } catch (Exception ignored) {
+        }
         instance = null;
         super.onDestroy();
     }
@@ -569,8 +599,8 @@ public class GateService extends AccessibilityService {
         // 锁屏暂停期间一律不处理：锁屏界面 / SystemUI 的窗口事件不是「离开」，
         // 否则睡前锁个屏，60 秒后又被判成 left，解锁回来照样弹门
         if (paused) {
-            // 兜底：个别 ROM 不派发 SCREEN_ON，只要有窗口事件且屏幕亮着就当已经解锁
-            if (!screenInteractive()) return;
+            // 兜底：个别 ROM 不派发 SCREEN_ON / USER_PRESENT，窗口事件+屏幕亮且已解锁才算回来
+            if (!screenInteractive() || keyguardLocked()) return;
             resumeFromPause();
             // 会话恢复了：这条多半是锁屏 / SystemUI 事件，忽略，15 秒内 tick 会自校正
             if (active != null) return;
@@ -1717,9 +1747,7 @@ public class GateService extends AccessibilityService {
         // 网页会话例外：人可能正在别的界面/电脑前，拉回主页很突兀，只弹提示
         boolean webEnded = endedPkg != null && endedPkg.startsWith(WEB_PREFIX);
         if ("manual".equals(reason) && !webEnded) {
-            // 结束之后又回到这个 App，不该再问一遍；等真的换到别的应用再解除
-            mutePkg = (endedLast == null || endedLast.length() == 0) ? endedPkg : endedLast;
-            muteUntil = SystemClock.elapsedRealtime() + 8000;   // 覆盖「结束→看小结→返回」这条路径
+            // 不再静音：用户点完结束看小结，按返回回抖音时应重新弹门问用途/时长
             try {
                 Intent i = new Intent(this, MainActivity.class);
                 i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
