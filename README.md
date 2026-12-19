@@ -7,6 +7,7 @@
 | 工具 | 平台 | 版本 | 用途 | 安装 |
 |---|---|---|---|---|
 | [bilibili-watchlater](scripts/bilibili-watchlater/README.md) | B 站 · 油猴 | 1.0.0 | 稍后看列表 → 一键复制链接 / 送 AI 总结 | [直装](https://raw.githubusercontent.com/cui-2017/traveler-toolbox/main/scripts/bilibili-watchlater/bilibili-watchlater.user.js) |
+| [xhs-speed-patch](scripts/xhs-speed-patch/README.md) | 小红书 · 油猴 | 1.1.0 | **临时方案**：小红书网页倍速 / 快进快退（Global Speed 适配未合并前的替代） | [直装](https://raw.githubusercontent.com/cui-2017/traveler-toolbox/main/scripts/xhs-speed-patch/xhs-speed-patch.user.js) |
 
 ## 应用
 
